@@ -11,5 +11,8 @@ namespace AlgoLib.Data.Result_Objects
         public required int[] IndicesMeasured { get; init; }
         public required double[] ParameterValues { get; init; }
         public required double DeltaT { get; init; }
+
+        /// <summary>Timestamp of the frame this result belongs to (ms, from ParameterData.TimestampMS).</summary>
+        public required ulong TimestampMs { get; init; }
     }
 }

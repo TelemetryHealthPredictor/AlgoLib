@@ -1,4 +1,5 @@
 ﻿using AlgoLib.Algorithms.Abstractions;
+using AlgoLib.Algorithms.Implementations.Helpers.Kalman;
 using AlgoLib.Data.Result_Objects;
 using MathNet.Numerics.LinearAlgebra;
 using ParameterDataLib;
@@ -8,7 +9,6 @@ namespace AlgoLib.Algorithms.Implementations
 {
     public class KalmanFilter : IKalmanFilter
     {
-        private const double MinVariance = 1e-9;
         private const ulong StabilizationMs = 60_000;
 
         private enum Stage
@@ -16,127 +16,60 @@ namespace AlgoLib.Algorithms.Implementations
             None,
             Predicted,
             Innovated,
-            Updated
+            Updated,
+            NoiseAdapted
         }
 
-        // ---- Fixed by the constructor ----
-        private readonly Dictionary<string, int> _parameterIndices;
-        private readonly int _stateVariableCount;
-        private readonly Matrix<double> _Fk;
+        private readonly string[] _parameterNames;
+        private readonly IReadOnlySet<string> _circularParameters;
 
-        // ---- Baseline, set by Init ----
         private bool _isInitialized;
-        private Matrix<double> _Qc = null!;
-        private double _b;
+        private Dictionary<string, KalmanFilterVariable> _variables = [];
 
-        // ---- Filter state, reset by Init ----
-        private Matrix<double> _Rk = null!;
-        private Matrix<double> _Pk = null!;
-        private Vector<double> _Xk = null!;
-        private Vector<double> _Z_scores = null!;
-        private ulong _lastTimestamp;
-        private bool _hasTimestamp;
-        private ulong _startTimestamp;
-        private bool _hasStartTimestamp;
+        private ulong? _lastFrameTimestamp;
+        private ulong? _settlingStartTimestamp;
 
-        // ---- Current step (always assigned by Predict before use) ----
         private Stage _stage;
         private ulong _stepTimestamp;
-        private double _deltaT;
-        private int[] _indicesInBatch = [];
-        private Matrix<double> _Hk = null!, _R_prev_k = null!, _Qk = null!, _Sk = null!, _Kk = null!;
-        private Vector<double> _Yk = null!, _Zk = null!;
+        private double _frameDeltaT;
+
+        // The variables this step applies to, in batch order. First readings aren't included.
+        private readonly List<KalmanFilterVariable> _measured = [];
 
         public KalmanFilter(NamingData namingData)
         {
-            string[] parameterNames = namingData.ParameterNames;
-            _stateVariableCount = parameterNames.Length;
-
-            _parameterIndices = [];
-            for (int i = 0; i < parameterNames.Length; i++)
-            {
-                _parameterIndices[parameterNames[i]] = i;
-            }
-
-            _Fk = Matrix<double>.Build.DenseIdentity(_stateVariableCount);
+            _parameterNames = namingData.ParameterNames;
+            _circularParameters = namingData.CircularParameters;
         }
 
-        /// <summary>
-        /// Sets the baseline values, resets the filter as if it never ran,
-        /// and restarts the stabilization period.
-        /// </summary>
-        /// <param name="qc">Noise intensities Qc: variance per second of each independent noise source.</param>
-        /// <param name="r0">Initial measurement noise covariance (n x n).</param>
-        /// <param name="forgettingFactor">Sage-Husa forgetting factor per second. Closer to 1 = longer memory.</param>
         public void Init(Vector<double> qc, Matrix<double> r0, double forgettingFactor)
         {
-            _Qc = Matrix<double>.Build.DiagonalOfDiagonalVector(qc);
-            _b = forgettingFactor;
+            ValidateBaseline(qc, r0);
 
-            _Rk = r0.Clone();
-            _Pk = r0.Clone();
-            _Xk = Vector<double>.Build.Dense(_stateVariableCount, double.NaN);
-            _Z_scores = Vector<double>.Build.Dense(_stateVariableCount);
+            _variables = CreateVariables(qc, r0, forgettingFactor);
+            ClearStep();
 
-            _lastTimestamp = 0;
-            _hasTimestamp = false;
-            _startTimestamp = 0;
-            _hasStartTimestamp = false;
-
-            _stage = Stage.None;
+            _lastFrameTimestamp = null;
+            _settlingStartTimestamp = null;
 
             _isInitialized = true;
         }
 
-        /// <summary>
-        /// Starts a new step: registers the measurements, then predicts over dt.
-        /// If not all parameters have been measured yet, the step is skipped
-        /// and the following steps do nothing.
-        /// </summary>
         public void Predict(ParameterData[] measurements)
         {
             EnsureInitialized();
-            _stage = Stage.None;
+            ClearStep();
 
-            int measurementsCount = measurements.Length;
-            if (measurementsCount == 0)
+            if (measurements.Length == 0)
                 return;
 
-            List<int> indicesInBatch = [];
-            List<double> valuesInBatch = [];
-            ulong newestTimestamp = measurements[0].TimestampMS;
+            SetMeasurements(measurements);
+            UpdateTiming(measurements[0].TimestampMS);
 
-            foreach (ParameterData paramData in measurements)
+            foreach (KalmanFilterVariable variable in _measured)
             {
-                if (_parameterIndices.TryGetValue(paramData.Name, out int parameterIndex))
-                {
-                    indicesInBatch.Add(parameterIndex);
-                    valuesInBatch.Add(paramData.Value);
-
-                    // If this parameter is being measured for the first time, add the measurement to X0
-                    if (double.IsNaN(_Xk[parameterIndex]))
-                    {
-                        _Xk[parameterIndex] = paramData.Value;
-                    }
-                }
+                variable.Predict();
             }
-
-            if (!_hasStartTimestamp)
-            {
-                _startTimestamp = newestTimestamp;
-                _hasStartTimestamp = true;
-            }
-            _stepTimestamp = newestTimestamp;
-
-            if (!AllParametersMeasured())
-                return;
-
-            _indicesInBatch = indicesInBatch.ToArray();
-            _deltaT = ComputeDeltaT(newestTimestamp);
-
-            AdjustQ(_deltaT);
-            PredictStep();
-            BuildMeasurementModel(indicesInBatch.ToArray(), valuesInBatch.ToArray());
 
             _stage = Stage.Predicted;
         }
@@ -147,8 +80,10 @@ namespace AlgoLib.Algorithms.Implementations
             if (_stage != Stage.Predicted)
                 return;
 
-            _Yk = _Zk - _Hk * _Xk;
-            _Sk = Symmetrize(_Hk * _Pk * _Hk.Transpose() + ExtractMeasuredR(_Rk));
+            foreach (KalmanFilterVariable variable in _measured)
+            {
+                variable.ComputeInnovation();
+            }
 
             _stage = Stage.Innovated;
         }
@@ -159,91 +94,68 @@ namespace AlgoLib.Algorithms.Implementations
             if (_stage != Stage.Innovated)
                 return;
 
-            // S is symmetric, so K^T = S^-1 (H P)  =>  K = (S.Solve(H P))^T
-            _Kk = _Sk.Solve(_Hk * _Pk).Transpose();
-
-            _Xk = _Xk + _Kk * _Yk;
-
-            Matrix<double> identity = Matrix<double>.Build.DenseIdentity(_stateVariableCount);
-            Matrix<double> iMinusKH = identity - _Kk * _Hk;
-            Matrix<double> rMeasured = ExtractMeasuredR(_Rk);
-
-            _Pk = Symmetrize(iMinusKH * _Pk * iMinusKH.Transpose() + _Kk * rMeasured * _Kk.Transpose());
+            foreach (KalmanFilterVariable variable in _measured)
+            {
+                variable.Update();
+            }
 
             _stage = Stage.Updated;
         }
 
-        /// <summary>
-        /// Full-length z-score vector (only measured indices refreshed this step).
-        /// Returns null if no valid step, or during the first minute after Init.
-        /// </summary>
         public Vector<double>? ComputeZScores()
         {
             EnsureInitialized();
-            if (_stage != Stage.Updated)
+            if (!IsUpdated())
                 return null;
 
-            Vector<double> newZScores = Vector<double>.Build.Dense(_Yk.Count, i =>
+            foreach (KalmanFilterVariable variable in _measured)
             {
-                double s = _Sk[i, i];
-                return s > 0 ? _Yk[i] / Math.Sqrt(s) : 0.0;
-            });
-
-            for (int i = 0; i < _indicesInBatch.Length; i++)
-            {
-                _Z_scores[_indicesInBatch[i]] = newZScores[i];
+                variable.ComputeZScore();
             }
 
             if (!IsStabilized())
                 return null;
 
-            if (_Z_scores.Any(double.IsNaN))
+            Vector<double> zScores = CollectZScores();
+
+            if (zScores.Exists(double.IsNaN))
             {
                 throw new NotFiniteNumberException();
             }
 
-            return _Z_scores.Clone();
+            return zScores;
         }
 
-        /// <summary>
-        /// r_ii = (1 - d) * r_ii + d * (Y_i^2 - (H P- H^T)_ii),  d = 1 - b^dt. R is floored to stay positive.
-        /// </summary>
         public void SageHusa()
         {
             EnsureInitialized();
-            if (_stage != Stage.Updated || _deltaT <= 0.0)
+            if (_stage != Stage.Updated)
                 return;
 
-            double d = 1.0 - Math.Pow(_b, _deltaT);
+            if (!IsUpdated() || !IsStabilized())
+                return;
 
-            // H P- H^T = S - R (both from before this update)
-            Matrix<double> hphT = _Sk - ExtractMeasuredR(_R_prev_k);
-
-            for (int measuredParamIndex = 0; measuredParamIndex < _indicesInBatch.Length; measuredParamIndex++)
+            foreach (KalmanFilterVariable variable in _measured)
             {
-                int stateVariableIndex = _indicesInBatch[measuredParamIndex];
-                double estimate = _Yk[measuredParamIndex] * _Yk[measuredParamIndex] - hphT[measuredParamIndex, measuredParamIndex];
-                double updated = (1.0 - d) * _R_prev_k[stateVariableIndex, stateVariableIndex] + d * estimate;
-                _Rk[stateVariableIndex, stateVariableIndex] = Math.Max(updated, MinVariance);
+                variable.AdaptProcessNoise();
             }
+
+            _stage = Stage.NoiseAdapted;
         }
 
-        /// <summary>
-        /// Returns null if no valid step, or during the first minute after Init.
-        /// </summary>
         public KalmanFilterResult? GetStepResult()
         {
             EnsureInitialized();
-            if (_stage != Stage.Updated || !IsStabilized())
+            if (!IsUpdated() || !IsStabilized())
                 return null;
 
             return new KalmanFilterResult()
             {
-                // Copied so later steps don't mutate a result a consumer is still reading
-                ParameterZScores = _Z_scores.Clone(),
-                IndicesMeasured = _indicesInBatch,
-                ParameterValues = _Xk.ToArray(),
-                DeltaT = _deltaT,
+                ParameterZScores = CollectZScores(),
+                IndicesMeasured = [.. _measured.Select(variable => variable.Index)],
+                ParameterValues = CollectEstimates(),
+                DeltaT = _frameDeltaT,
+                TimestampMs = _stepTimestamp
             };
         }
 
@@ -253,68 +165,145 @@ namespace AlgoLib.Algorithms.Implementations
                 throw new InvalidOperationException($"{nameof(Init)} must be called first.");
         }
 
-        private bool IsStabilized()
+        private void ValidateBaseline(Vector<double> qc, Matrix<double> r0)
         {
-            return _stepTimestamp >= _startTimestamp
-                && _stepTimestamp - _startTimestamp >= StabilizationMs;
+            int count = _parameterNames.Length;
+
+            if (qc.Count != count)
+            {
+                throw new ArgumentException($"Expected {count} Qc values, got {qc.Count}.", nameof(qc));
+            }
+
+            if (r0.RowCount != count || r0.ColumnCount != count)
+            {
+                throw new ArgumentException(
+                    $"Expected R0 of {count} x {count}, got {r0.RowCount} x {r0.ColumnCount}.", nameof(r0));
+            }
+
+            for (int i = 0; i < count; i++)
+            {
+                for (int j = 0; j < count; j++)
+                {
+                    if (i != j && r0[i, j] != 0.0)
+                        throw new ArgumentException($"R0 must be diagonal, but R0[{i}, {j}] = {r0[i, j]}.", nameof(r0));
+                }
+            }
         }
 
-        private double ComputeDeltaT(ulong newestTimestamp)
+        private Dictionary<string, KalmanFilterVariable> CreateVariables(
+            Vector<double> qc, Matrix<double> r0, double forgettingFactor)
         {
-            if (!_hasTimestamp)
+            Dictionary<string, KalmanFilterVariable> variables = new(_parameterNames.Length);
+
+            for (int i = 0; i < _parameterNames.Length; i++)
             {
-                _lastTimestamp = newestTimestamp;
-                _hasTimestamp = true;
+                bool isCircular = _circularParameters.Contains(_parameterNames[i]);
+                KalmanFilterVariable variable = new(i, qc[i], r0[i, i], forgettingFactor, isCircular);
+
+                if (!variables.TryAdd(_parameterNames[i], variable))
+                {
+                    throw new InvalidOperationException(
+                        $"Parameter name '{_parameterNames[i]}' appears more than once.");
+                }
+            }
+
+            return variables;
+        }
+
+        private void ClearStep()
+        {
+            _stage = Stage.None;
+            _measured.Clear();
+
+            foreach (KalmanFilterVariable variable in _variables.Values)
+            {
+                variable.ClearStep();
+            }
+        }
+
+        private void SetMeasurements(ParameterData[] measurements)
+        {
+            foreach (ParameterData measurement in measurements)
+            {
+                if (!_variables.TryGetValue(measurement.Name, out KalmanFilterVariable? variable))
+                    continue;
+
+                bool isFirstReading = !variable.HasEstimate;
+
+                variable.SetMeasurement(measurement);
+
+                if (!isFirstReading)
+                {
+                    _measured.Add(variable);
+                }
+            }
+        }
+
+        private void UpdateTiming(ulong timestamp)
+        {
+            _stepTimestamp = timestamp;
+            _frameDeltaT = ComputeFrameDeltaT(timestamp);
+
+            if (_settlingStartTimestamp is null && AllParametersMeasured())
+            {
+                _settlingStartTimestamp = timestamp;
+            }
+        }
+
+        private double ComputeFrameDeltaT(ulong timestamp)
+        {
+            if (_lastFrameTimestamp is not ulong lastTimestamp)
+            {
+                _lastFrameTimestamp = timestamp;
                 return 0.0;
             }
 
-            if (newestTimestamp <= _lastTimestamp)
+            if (timestamp <= lastTimestamp)
                 return 0.0;
 
-            double dt = (newestTimestamp - _lastTimestamp) / 1000.0;
-            _lastTimestamp = newestTimestamp;
-            return dt;
-        }
-
-        private void AdjustQ(double dt)
-        {
-            _Qk = dt > 0.0
-                ? _Qc * dt
-                : Matrix<double>.Build.Dense(_stateVariableCount, _stateVariableCount);
-        }
-
-        private void PredictStep()
-        {
-            _Xk = _Fk * _Xk;
-            _Pk = Symmetrize(_Pk + _Qk);
-        }
-
-        private void BuildMeasurementModel(int[] indices, double[] values)
-        {
-            _Hk = Matrix<double>.Build.Dense(indices.Length, _stateVariableCount);
-
-            for (int row = 0; row < indices.Length; row++)
-            {
-                _Hk[row, indices[row]] = 1.0;
-            }
-
-            _Zk = Vector<double>.Build.DenseOfArray(values);
-            _R_prev_k = _Rk.Clone();
-        }
-
-        private Matrix<double> ExtractMeasuredR(Matrix<double> fullR)
-        {
-            return _Hk * fullR * _Hk.Transpose();
-        }
-
-        private static Matrix<double> Symmetrize(Matrix<double> a)
-        {
-            return (a + a.Transpose()) * 0.5;
+            _lastFrameTimestamp = timestamp;
+            return (timestamp - lastTimestamp) / 1000.0;
         }
 
         private bool AllParametersMeasured()
         {
-            return !_Xk.Any(double.IsNaN);
+            return _variables.Values.All(variable => variable.HasEstimate);
+        }
+
+        private bool IsUpdated()
+        {
+            return _stage is Stage.Updated or Stage.NoiseAdapted;
+        }
+
+        private bool IsStabilized()
+        {
+            return _settlingStartTimestamp is ulong start
+                && _stepTimestamp >= start
+                && _stepTimestamp - start >= StabilizationMs;
+        }
+
+        private Vector<double> CollectZScores()
+        {
+            double[] zScores = new double[_parameterNames.Length];
+
+            foreach (KalmanFilterVariable variable in _variables.Values)
+            {
+                zScores[variable.Index] = variable.ZScore;
+            }
+
+            return Vector<double>.Build.Dense(zScores);
+        }
+
+        private double[] CollectEstimates()
+        {
+            double[] estimates = new double[_parameterNames.Length];
+
+            foreach (KalmanFilterVariable variable in _variables.Values)
+            {
+                estimates[variable.Index] = variable.EstimatedValue;
+            }
+
+            return estimates;
         }
     }
 }

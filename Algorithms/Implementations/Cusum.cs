@@ -1,4 +1,5 @@
 ﻿using AlgoLib.Algorithms.Abstractions;
+using AlgoLib.Algorithms.Implementations.Helpers.Cusum;
 using AlgoLib.Data.Result_Objects;
 using ThpUtils.Naming;
 
@@ -14,43 +15,38 @@ namespace AlgoLib.Algorithms.Implementations
             RawComputed
         }
 
+        // Parameter order of every array Cusum receives and returns.
+        // Also turns a parameter's index into its key in _variables.
         private readonly string[] _parameterNames;
 
-        // ---- State carried across steps, reset by Init ----
-        private readonly double[] _positiveCusums;
-        private readonly double[] _negativeCusums;
-
-        // ---- Baseline, set by Init ----
+        // ---- One per parameter, keyed by name. Replaced by Init ----
         private bool _isInitialized;
-        private double[] _slacks = null!;      // K per parameter
-        private double[] _thresholds = null!;  // h per parameter
+        private Dictionary<string, CusumVariable> _variables = [];
 
         // ---- Current step only ----
         private Stage _stage;
         private KalmanFilterResult? _kalmanResult;
         private readonly List<string> _anomalousNames = [];
         private readonly List<double> _anomalousValues = [];
-        private readonly List<double> _excesses = [];
         private double _cusumRaw;
 
         public Cusum(NamingData namingData)
         {
             _parameterNames = namingData.ParameterNames;
-
-            _positiveCusums = new double[_parameterNames.Length];
-            _negativeCusums = new double[_parameterNames.Length];
         }
 
         /// <summary>Sets the baseline values and resets the CUSUM as if it never ran.</summary>
         /// <param name="slacks">Slack (K) per parameter, in units of standard deviations.</param>
-        /// <param name="thresholds">Decision threshold (h) per parameter, in units of standard deviations.</param>
+        /// <param name="thresholds">
+        /// Decision threshold (h) per parameter, in units of standard deviations.
+        /// Can be empty if only <see cref="RecalculateCusums"/> will be used.
+        /// </param>
         public void Init(double[] slacks, double[] thresholds)
         {
-            _slacks = (double[])slacks.Clone();
-            _thresholds = (double[])thresholds.Clone();
+            ValidateBaseline(slacks, thresholds);
 
-            Array.Clear(_positiveCusums);
-            Array.Clear(_negativeCusums);
+            // If creating the variables fails, the previous variables and step stay as they were
+            _variables = CreateVariables(slacks, thresholds);
             ClearStep();
 
             _isInitialized = true;
@@ -65,17 +61,13 @@ namespace AlgoLib.Algorithms.Implementations
 
             foreach (int i in kalmanResult.IndicesMeasured)
             {
-                double zScore = kalmanResult.ParameterZScores[i];
-                double k = _slacks[i];
-
-                _positiveCusums[i] = Math.Max(0.0, _positiveCusums[i] + zScore - k);
-                _negativeCusums[i] = Math.Max(0.0, _negativeCusums[i] - zScore - k);
+                GetVariable(i).Update(kalmanResult.ParameterZScores[i]);
             }
 
             double[] result = new double[_parameterNames.Length];
             for (int i = 0; i < result.Length; i++)
             {
-                result[i] = Math.Max(_positiveCusums[i], _negativeCusums[i]);
+                result[i] = GetVariable(i).Value;
             }
 
             _stage = Stage.Recalculated;
@@ -88,15 +80,11 @@ namespace AlgoLib.Algorithms.Implementations
 
             _anomalousNames.Clear();
             _anomalousValues.Clear();
-            _excesses.Clear();
 
-            foreach (int i in kalmanResult.IndicesMeasured)
+            for (int i = 0; i < _parameterNames.Length; i++)
             {
-                double ratio = Math.Max(_positiveCusums[i], _negativeCusums[i]) / _thresholds[i];
-
-                if (ratio > 1.0)
+                if (GetVariable(i).IsAnomalous)
                 {
-                    _excesses.Add(ratio - 1.0);
                     _anomalousNames.Add(_parameterNames[i]);
                     _anomalousValues.Add(kalmanResult.ParameterValues[i]);
                 }
@@ -107,9 +95,13 @@ namespace AlgoLib.Algorithms.Implementations
 
         public double ComputeCusumRaw()
         {
-            Require(Stage.AnomaliesComputed, nameof(ComputeAnomalies));
+            KalmanFilterResult kalmanResult = Require(Stage.AnomaliesComputed, nameof(ComputeAnomalies));
 
-            _cusumRaw = _excesses.Sum();
+            _cusumRaw = 0;
+            foreach (CusumVariable variable in _variables.Values)
+            {
+                _cusumRaw += variable.Excess;
+            }
 
             _stage = Stage.RawComputed;
 
@@ -118,14 +110,53 @@ namespace AlgoLib.Algorithms.Implementations
 
         public CusumResult GetStepResult()
         {
-            Require(Stage.RawComputed, nameof(ComputeCusumRaw));
+            KalmanFilterResult kalmanResult = Require(Stage.RawComputed, nameof(ComputeCusumRaw));
 
             return new CusumResult()
             {
                 AnomalousParameterNames = [.. _anomalousNames],
                 AnomalousParameterValues = [.. _anomalousValues],
-                CusumRaw = _cusumRaw
+                CusumRaw = _cusumRaw,
+                TimestampMs = kalmanResult.TimestampMs
             };
+        }
+
+        private void ValidateBaseline(double[] slacks, double[] thresholds)
+        {
+            if (slacks.Length != _parameterNames.Length)
+            {
+                throw new ArgumentException(
+                    $"Expected {_parameterNames.Length} slacks, got {slacks.Length}.", nameof(slacks));
+            }
+
+            if (thresholds.Length != 0 && thresholds.Length != _parameterNames.Length)
+            {
+                throw new ArgumentException(
+                    $"Expected 0 or {_parameterNames.Length} thresholds, got {thresholds.Length}.", nameof(thresholds));
+            }
+        }
+
+        private Dictionary<string, CusumVariable> CreateVariables(double[] slacks, double[] thresholds)
+        {
+            Dictionary<string, CusumVariable> variables = new(_parameterNames.Length);
+
+            for (int i = 0; i < _parameterNames.Length; i++)
+            {
+                double? threshold = thresholds.Length == 0 ? null : thresholds[i];
+
+                if (!variables.TryAdd(_parameterNames[i], new CusumVariable(slacks[i], threshold)))
+                {
+                    throw new InvalidOperationException(
+                        $"Parameter name '{_parameterNames[i]}' appears more than once.");
+                }
+            }
+
+            return variables;
+        }
+
+        private CusumVariable GetVariable(int parameterIndex)
+        {
+            return _variables[_parameterNames[parameterIndex]];
         }
 
         private void EnsureInitialized()
@@ -150,7 +181,6 @@ namespace AlgoLib.Algorithms.Implementations
             _kalmanResult = null;
             _anomalousNames.Clear();
             _anomalousValues.Clear();
-            _excesses.Clear();
             _cusumRaw = 0.0;
         }
     }
