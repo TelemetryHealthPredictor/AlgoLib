@@ -9,5 +9,7 @@ namespace AlgoLib.Data.Result_Objects
         public required List<string> AnomalousParameterNames { get; set; }
         public required List<double> AnomalousParameterValues { get; set; }
         public required double CusumRaw { get; set; }
+
+        public required ulong TimestampMs { get; init; }
     }
 }

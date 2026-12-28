@@ -11,5 +11,7 @@ namespace AlgoLib.Data.Result_Objects
         public required int[] IndicesMeasured { get; init; }
         public required double[] ParameterValues { get; init; }
         public required double DeltaT { get; init; }
+
+        public required ulong TimestampMs { get; init; }
     }
 }

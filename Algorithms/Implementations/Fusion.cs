@@ -1,109 +1,146 @@
 ﻿using AlgoLib.Algorithms.Abstractions;
+using AlgoLib.Data;
 using AlgoLib.Data.Result_Objects;
 using AlgoLib.Utilities;
+using ThpUtils.Enums;
 
-namespace TelemetryHealthPredictor.Algorithm.Delegates.Implementations
+namespace AlgoLib.Algorithms.Implementations
 {
     public class Fusion : IFusion
     {
         private const double MaxScore = 100.0;
         private const double MinScore = 1.0;
 
-        private readonly AnchorLadder _cusumLadder;
-        private readonly AnchorLadder _d2Ladder;
+        private bool _isInitialized;
+        private OrderedThresholds _cusumThresholds = null!;
+        private OrderedThresholds _d2Thresholds = null!;
+        private double[] _thresholdScores = [];
+        private double _d2Weight;
+        private double _tDecay;
+        private (HealthState State, double Entry, double Exit)[] _stateThresholds = [];
 
-        private readonly double _d2Weight;
-        private readonly double _tDecay;
-        private readonly double _hysteresisEntryValue, _hysteresisExitValue;
-
-        // State carried between frames.
         private double _decayedHealthScore = MaxScore;
-        private bool _inAlert;
+        private HealthState _state = HealthState.Normal;
+        private ScoreLosses? _lastScoreLosses;
 
-        /// <param name="cusumLevels">
-        /// A list of levels for CUSUM Raw.
-        /// Each one represents how often it will be at that value or higher.
-        /// Index 0 - the value that is exceeded 100% of the time in the dataset.
-        /// Index 1 - the value that is exceeded 10% of the time in the dataset, etc.
-        /// </param>
-        /// <param name="d2Levels">
-        /// A list of levels for Mahalanobis Distance squared.
-        /// Each one represents how often it will be at that value or higher.
-        /// Index 0 - the value that is exceeded 100% of the time in the dataset.
-        /// Index 1 - the value that is exceeded 10% of the time in the dataset, etc.
-        /// Must be the same length as cusumLevels, with the same index meaning the same frequency.
-        /// </param>
-        /// <param name="d2Weight">
-        /// How much weight is given to Mahalanobis Distance in the health score calculation.
-        /// 1 - d2Weight = the weight given to CUSUM.
-        /// </param>
-        /// <param name="tDecay">
-        /// Recovery time constant of the health score, in seconds.
-        /// The score drops instantly when the pre-decay score drops, but recovers
-        /// toward 100 gradually: the remaining gap to 100 shrinks by a factor of
-        /// exp(-DeltaT / tDecay) per frame. Zero or less disables decay.
-        /// </param>
-        /// <param name="hysteresisEntryValue">
-        /// Health score needs to go below EntryValue to be considered alert worthy.
-        /// </param>
-        /// <param name="hysteresisExitValue">
-        /// Health score needs to go back above ExitValue to stop constituting an alert.
-        /// </param>
-        public Fusion
+        public ScoreLosses LastScoreLosses =>
+            _lastScoreLosses ?? throw new InvalidOperationException($"No frame has been scored since {nameof(Init)}.");
+
+        public void Init
         (
-            double[] cusumLevels,
-            double[] d2Levels,
+            double[] cusumThresholds,
+            double[] d2Thresholds,
+            double[] thresholdScores,
             double d2Weight,
             double tDecay,
-            double hysteresisEntryValue,
-            double hysteresisExitValue
+            HealthStateThresholds stateThresholds
         )
         {
-            _cusumLadder = new AnchorLadder(cusumLevels);
-            _d2Ladder = new AnchorLadder(d2Levels);
+            if (cusumThresholds.Length != d2Thresholds.Length)
+                throw new ArgumentException(
+                    $"{nameof(cusumThresholds)} ({cusumThresholds.Length}) and {nameof(d2Thresholds)} ({d2Thresholds.Length}) must be the same length.");
+
+            EnsureValid(thresholdScores, d2Thresholds.Length);
+            EnsureValid(stateThresholds);
+
+            _cusumThresholds = new OrderedThresholds(cusumThresholds);
+            _d2Thresholds = new OrderedThresholds(d2Thresholds);
+            _thresholdScores = [.. thresholdScores];
             _d2Weight = d2Weight;
             _tDecay = tDecay;
-            _hysteresisEntryValue = hysteresisEntryValue;
-            _hysteresisExitValue = hysteresisExitValue;
+            _stateThresholds =
+            [
+                (HealthState.Critical, stateThresholds.CriticalEntry, stateThresholds.CriticalExit),
+                (HealthState.Alert, stateThresholds.AlertEntry, stateThresholds.AlertExit),
+                (HealthState.Watch, stateThresholds.WatchEntry, stateThresholds.WatchExit)
+            ];
+
+            _decayedHealthScore = MaxScore;
+            _state = HealthState.Normal;
+            _lastScoreLosses = null;
+
+            _isInitialized = true;
         }
 
         public AlgorithmResult FusionDelegate(Tuple<MahalanobisResult, CusumResult> combinedResult)
         {
+            if (!_isInitialized)
+                throw new InvalidOperationException($"{nameof(Init)} must be called first.");
+
             MahalanobisResult mahalanobis = combinedResult.Item1;
             CusumResult cusum = combinedResult.Item2;
 
-            double standardizedMahalanobis = Standardize(_d2Ladder, mahalanobis.DistanceSquared);
-            double standardizedCusum = Standardize(_cusumLadder, cusum.CusumRaw);
+            if (mahalanobis.TimestampMs != cusum.TimestampMs)
+                throw new InvalidOperationException(
+                    $"The Mahalanobis result ({mahalanobis.TimestampMs} ms) and the CUSUM result ({cusum.TimestampMs} ms) are from different frames.");
+
+            double standardizedMahalanobis = Standardize(_d2Thresholds, mahalanobis.DistanceSquared);
+            double standardizedCusum = Standardize(_cusumThresholds, cusum.CusumRaw);
 
             double preDecayScore = _d2Weight * standardizedMahalanobis + (1 - _d2Weight) * standardizedCusum;
 
+            _lastScoreLosses = new ScoreLosses()
+            {
+                D2 = _d2Weight * (MaxScore - standardizedMahalanobis),
+                CusumRaw = (1 - _d2Weight) * (MaxScore - standardizedCusum)
+            };
+
+            HealthState oldState = _state;
+
             UpdateHealthScore(preDecayScore, mahalanobis.DeltaT);
+            UpdateState();
 
             return new AlgorithmResult()
             {
+                TimestampMs = mahalanobis.TimestampMs,
                 HealthScore = (int)Math.Round(_decayedHealthScore),
-                MahalanobisAnomalies = mahalanobis.OutlierParameters,
-                CusumAnomalies = cusum.AnomalousParameterNames
-                    .Zip(cusum.AnomalousParameterValues)
-                    .ToDictionary(pair => pair.First, pair => pair.Second),
-                InAlert = _inAlert
+                State = _state,
+                StateChange = _state == oldState ? null : CreateStateChange(oldState, mahalanobis, cusum)
             };
         }
 
-        /// <summary>
-        /// Maps a raw value to a 1-100 score: level 0 maps to 100, the top level maps to 1, linear in between.
-        /// </summary>
-        private static double Standardize(AnchorLadder ladder, double value)
+        private static void EnsureValid(double[] thresholdScores, int thresholdCount)
         {
-            double fraction = ladder.GetLevel(value) / ladder.LastIndex;
+            if (thresholdScores.Length != thresholdCount || thresholdCount < 2)
+                throw new ArgumentException(
+                    $"Expected one score per threshold ({thresholdCount}, at least 2), got {thresholdScores.Length}.", nameof(thresholdScores));
 
-            return MaxScore - (MaxScore - MinScore) * fraction;
+            bool doScoresDecrease = thresholdScores.Zip(thresholdScores.Skip(1)).All(pair => pair.First > pair.Second);
+
+            if (!(doScoresDecrease && thresholdScores[0] == MaxScore && thresholdScores[^1] >= MinScore))
+                throw new ArgumentException(
+                    $"The scores must start at {MaxScore}, decrease at every threshold and end at {MinScore} or above, " +
+                    $"but they are {string.Join(", ", thresholdScores)}.", nameof(thresholdScores));
         }
 
-        /// <summary>
-        /// Applies decay (drops are immediate, recovery is gradual toward 100),
-        /// then updates the alert state using hysteresis on the unrounded score.
-        /// </summary>
+        private static void EnsureValid(HealthStateThresholds thresholds)
+        {
+            bool doEntriesDecrease = thresholds.WatchEntry > thresholds.AlertEntry
+                                  && thresholds.AlertEntry > thresholds.CriticalEntry;
+
+            if (!doEntriesDecrease)
+                throw new ArgumentException("The entry values must decrease from Watch to Alert to Critical.", nameof(thresholds));
+
+            bool areExitsAboveEntries = thresholds.WatchExit > thresholds.WatchEntry
+                                     && thresholds.AlertExit > thresholds.AlertEntry
+                                     && thresholds.CriticalExit > thresholds.CriticalEntry;
+
+            if (!areExitsAboveEntries)
+                throw new ArgumentException("Each state's exit value must be above its entry value.", nameof(thresholds));
+        }
+
+        private double Standardize(OrderedThresholds thresholds, double value)
+        {
+            double position = thresholds.GetPosition(value);
+
+            int lower = Math.Min((int)position, _thresholdScores.Length - 2);
+
+            double lowerScore = _thresholdScores[lower];
+            double upperScore = _thresholdScores[lower + 1];
+
+            return lowerScore + (position - lower) * (upperScore - lowerScore);
+        }
+
         private void UpdateHealthScore(double preDecayScore, double deltaT)
         {
             double score = preDecayScore;
@@ -116,15 +153,37 @@ namespace TelemetryHealthPredictor.Algorithm.Delegates.Implementations
             }
 
             _decayedHealthScore = score;
+        }
 
-            if (!_inAlert && score < _hysteresisEntryValue)
+        private void UpdateState()
+        {
+            foreach ((HealthState state, double entry, double exit) in _stateThresholds)
             {
-                _inAlert = true;
+                bool isEntered = _decayedHealthScore < entry;
+
+                bool isHeld = state <= _state && _decayedHealthScore <= exit;
+
+                if (isEntered || isHeld)
+                {
+                    _state = state;
+                    return;
+                }
             }
-            else if (_inAlert && score > _hysteresisExitValue)
+
+            _state = HealthState.Normal;
+        }
+
+        private StateChange CreateStateChange(HealthState oldState, MahalanobisResult mahalanobis, CusumResult cusum)
+        {
+            bool gotWorse = _state > oldState;
+
+            return new StateChange()
             {
-                _inAlert = false;
-            }
+                OldState = oldState,
+                NewState = _state,
+                SlowDriftParameters = gotWorse ? [.. cusum.AnomalousParameterNames] : null,
+                SuspiciousParameters = gotWorse ? [.. mahalanobis.OutlierParameters.Keys] : null
+            };
         }
     }
 }
