@@ -15,15 +15,11 @@ namespace AlgoLib.Algorithms.Implementations
             RawComputed
         }
 
-        // Parameter order of every array Cusum receives and returns.
-        // Also turns a parameter's index into its key in _variables.
         private readonly string[] _parameterNames;
 
-        // ---- One per parameter, keyed by name. Replaced by Init ----
         private bool _isInitialized;
         private Dictionary<string, CusumVariable> _variables = [];
 
-        // ---- Current step only ----
         private Stage _stage;
         private KalmanFilterResult? _kalmanResult;
         private readonly List<string> _anomalousNames = [];
@@ -35,17 +31,10 @@ namespace AlgoLib.Algorithms.Implementations
             _parameterNames = namingData.ParameterNames;
         }
 
-        /// <summary>Sets the baseline values and resets the CUSUM as if it never ran.</summary>
-        /// <param name="slacks">Slack (K) per parameter, in units of standard deviations.</param>
-        /// <param name="thresholds">
-        /// Decision threshold (h) per parameter, in units of standard deviations.
-        /// Can be empty if only <see cref="RecalculateCusums"/> will be used.
-        /// </param>
         public void Init(double[] slacks, double[] thresholds)
         {
             ValidateBaseline(slacks, thresholds);
 
-            // If creating the variables fails, the previous variables and step stay as they were
             _variables = CreateVariables(slacks, thresholds);
             ClearStep();
 

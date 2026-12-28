@@ -7,7 +7,6 @@ namespace AlgoLib.Algorithms.Implementations.Helpers.Kalman
     {
         private readonly Dictionary<string, KalmanFilterVariable> _variablesByName;
 
-        // The variables this step applies to, in batch order. First readings aren't included.
         private readonly List<KalmanFilterVariable> _measured = [];
 
         public KalmanVariableGroup

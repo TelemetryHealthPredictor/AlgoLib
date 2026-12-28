@@ -12,12 +12,12 @@ namespace AlgoLib.Algorithms.Implementations
         private const double MinScore = 1.0;
 
         private bool _isInitialized;
-        private AnchorLadder _cusumLadder = null!;
-        private AnchorLadder _d2Ladder = null!;
-        private double[] _anchorScores = []; // one per ladder anchor
+        private OrderedThresholds _cusumThresholds = null!;
+        private OrderedThresholds _d2Thresholds = null!;
+        private double[] _thresholdScores = [];
         private double _d2Weight;
         private double _tDecay;
-        private (HealthState State, double Entry, double Exit)[] _stateThresholds = []; // most severe first
+        private (HealthState State, double Entry, double Exit)[] _stateThresholds = [];
 
         private double _decayedHealthScore = MaxScore;
         private HealthState _state = HealthState.Normal;
@@ -30,7 +30,7 @@ namespace AlgoLib.Algorithms.Implementations
         (
             double[] cusumThresholds,
             double[] d2Thresholds,
-            double[] anchorScores,
+            double[] thresholdScores,
             double d2Weight,
             double tDecay,
             HealthStateThresholds stateThresholds
@@ -40,12 +40,12 @@ namespace AlgoLib.Algorithms.Implementations
                 throw new ArgumentException(
                     $"{nameof(cusumThresholds)} ({cusumThresholds.Length}) and {nameof(d2Thresholds)} ({d2Thresholds.Length}) must be the same length.");
 
-            EnsureValid(anchorScores, d2Thresholds.Length);
+            EnsureValid(thresholdScores, d2Thresholds.Length);
             EnsureValid(stateThresholds);
 
-            _cusumLadder = new AnchorLadder(cusumThresholds);
-            _d2Ladder = new AnchorLadder(d2Thresholds);
-            _anchorScores = [.. anchorScores];
+            _cusumThresholds = new OrderedThresholds(cusumThresholds);
+            _d2Thresholds = new OrderedThresholds(d2Thresholds);
+            _thresholdScores = [.. thresholdScores];
             _d2Weight = d2Weight;
             _tDecay = tDecay;
             _stateThresholds =
@@ -74,8 +74,8 @@ namespace AlgoLib.Algorithms.Implementations
                 throw new InvalidOperationException(
                     $"The Mahalanobis result ({mahalanobis.TimestampMs} ms) and the CUSUM result ({cusum.TimestampMs} ms) are from different frames.");
 
-            double standardizedMahalanobis = Standardize(_d2Ladder, mahalanobis.DistanceSquared);
-            double standardizedCusum = Standardize(_cusumLadder, cusum.CusumRaw);
+            double standardizedMahalanobis = Standardize(_d2Thresholds, mahalanobis.DistanceSquared);
+            double standardizedCusum = Standardize(_cusumThresholds, cusum.CusumRaw);
 
             double preDecayScore = _d2Weight * standardizedMahalanobis + (1 - _d2Weight) * standardizedCusum;
 
@@ -99,19 +99,18 @@ namespace AlgoLib.Algorithms.Implementations
             };
         }
 
-        private static void EnsureValid(double[] anchorScores, int anchorCount)
+        private static void EnsureValid(double[] thresholdScores, int thresholdCount)
         {
-            if (anchorScores.Length != anchorCount || anchorCount < 2)
+            if (thresholdScores.Length != thresholdCount || thresholdCount < 2)
                 throw new ArgumentException(
-                    $"Expected one score per ladder anchor ({anchorCount}, at least 2), got {anchorScores.Length}.", nameof(anchorScores));
+                    $"Expected one score per threshold ({thresholdCount}, at least 2), got {thresholdScores.Length}.", nameof(thresholdScores));
 
-            bool doScoresDecrease = anchorScores.Zip(anchorScores.Skip(1)).All(pair => pair.First > pair.Second);
+            bool doScoresDecrease = thresholdScores.Zip(thresholdScores.Skip(1)).All(pair => pair.First > pair.Second);
 
-            // Written so that NaN fails too
-            if (!(doScoresDecrease && anchorScores[0] == MaxScore && anchorScores[^1] >= MinScore))
+            if (!(doScoresDecrease && thresholdScores[0] == MaxScore && thresholdScores[^1] >= MinScore))
                 throw new ArgumentException(
-                    $"The scores must start at {MaxScore}, decrease at every anchor and end at {MinScore} or above, " +
-                    $"but they are {string.Join(", ", anchorScores)}.", nameof(anchorScores));
+                    $"The scores must start at {MaxScore}, decrease at every threshold and end at {MinScore} or above, " +
+                    $"but they are {string.Join(", ", thresholdScores)}.", nameof(thresholdScores));
         }
 
         private static void EnsureValid(HealthStateThresholds thresholds)
@@ -130,22 +129,16 @@ namespace AlgoLib.Algorithms.Implementations
                 throw new ArgumentException("Each state's exit value must be above its entry value.", nameof(thresholds));
         }
 
-        /// <summary>
-        /// A value at an anchor gets that anchor's score. Between two anchors, the score is the same
-        /// share of the way between their scores. For example, at level 1.25, it's a quarter of the way
-        /// from the second anchor's score to the third's.
-        /// </summary>
-        private double Standardize(AnchorLadder ladder, double value)
+        private double Standardize(OrderedThresholds thresholds, double value)
         {
-            double level = ladder.GetLevel(value);
+            double position = thresholds.GetPosition(value);
 
-            // The last anchor has no anchor after it, so it uses the last two anchors, all the way to the second
-            int lower = Math.Min((int)level, _anchorScores.Length - 2);
+            int lower = Math.Min((int)position, _thresholdScores.Length - 2);
 
-            double lowerScore = _anchorScores[lower];
-            double upperScore = _anchorScores[lower + 1];
+            double lowerScore = _thresholdScores[lower];
+            double upperScore = _thresholdScores[lower + 1];
 
-            return lowerScore + (level - lower) * (upperScore - lowerScore);
+            return lowerScore + (position - lower) * (upperScore - lowerScore);
         }
 
         private void UpdateHealthScore(double preDecayScore, double deltaT)

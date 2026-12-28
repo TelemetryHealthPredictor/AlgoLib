@@ -15,7 +15,6 @@ namespace AlgoLib.Algorithms.Implementations.Helpers.Kalman
             Qc = startingQc;
             _minQc = Math.Max(MinShareOfStartingQc * startingQc, AbsoluteMinQc);
 
-            // With a tiny starting Qc, the maximum could be below AbsoluteMinQc, and Math.Clamp would throw
             _maxQc = Math.Max(MaxShareOfStartingQc * startingQc, _minQc);
             _forgettingFactor = forgettingFactor;
         }
