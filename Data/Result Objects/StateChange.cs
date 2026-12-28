@@ -1,3 +1,5 @@
+using ThpUtils.Enums;
+
 namespace AlgoLib.Data.Result_Objects
 {
     /// <summary>

@@ -6,7 +6,7 @@ namespace AlgoLib.Algorithms.Implementations.Helpers.Kalman
     {
         private readonly double _measurementNoise;
         private readonly ProcessNoise _processNoise;
-        private readonly bool _isCircular;
+        private readonly bool _isWrapAround;
 
         private StateEstimate? _estimate;
         private VariableStep? _step;
@@ -17,13 +17,13 @@ namespace AlgoLib.Algorithms.Implementations.Helpers.Kalman
             double startingQc,
             double measurementNoise,
             double forgettingFactor,
-            bool isCircular
+            bool isWrapAround
         )
         {
             Index = index;
             _measurementNoise = measurementNoise;
             _processNoise = new ProcessNoise(startingQc, forgettingFactor);
-            _isCircular = isCircular;
+            _isWrapAround = isWrapAround;
         }
 
         public int Index { get; }
@@ -50,7 +50,7 @@ namespace AlgoLib.Algorithms.Implementations.Helpers.Kalman
 
             _step = new VariableStep(measurement);
             _estimate ??= new StateEstimate(
-                measurement.Value, _measurementNoise, measurement.TimestampMS, _isCircular);
+                measurement.Value, _measurementNoise, measurement.TimestampMS, _isWrapAround);
         }
 
         public void Predict()

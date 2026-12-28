@@ -4,20 +4,20 @@ namespace AlgoLib.Algorithms.Implementations.Helpers.Kalman
     {
         private const double FullTurn = 360.0;
 
-        private readonly bool _isCircular;
+        private readonly bool _isWrapAround;
 
         private double _variance;
         private ulong _timestampMs;
 
-        /// <param name="isCircular">
+        /// <param name="isWrapAround">
         /// Whether the value is an angle from -180 to 180 degrees, where -180 and 180 are the same angle.
         /// </param>
-        public StateEstimate(double value, double variance, ulong timestampMs, bool isCircular)
+        public StateEstimate(double value, double variance, ulong timestampMs, bool isWrapAround)
         {
             Value = value;
             _variance = variance;
             _timestampMs = timestampMs;
-            _isCircular = isCircular;
+            _isWrapAround = isWrapAround;
         }
 
         public double Value { get; private set; }
@@ -53,12 +53,12 @@ namespace AlgoLib.Algorithms.Implementations.Helpers.Kalman
         }
 
         /// <summary>
-        /// For a circular value, returns the same angle from -180 to 180 degrees, so going from 179 to -179
+        /// For a wrap-around value, returns the same angle from -180 to 180 degrees, so going from 179 to -179
         /// counts as 2 degrees instead of -358. Other values don't change.
         /// </summary>
         private double Wrap(double value)
         {
-            return _isCircular ? value - FullTurn * Math.Round(value / FullTurn) : value;
+            return _isWrapAround ? value - FullTurn * Math.Round(value / FullTurn) : value;
         }
     }
 }

@@ -2,6 +2,7 @@
 using AlgoLib.Data;
 using AlgoLib.Data.Result_Objects;
 using AlgoLib.Utilities;
+using ThpUtils.Enums;
 
 namespace AlgoLib.Algorithms.Implementations
 {
